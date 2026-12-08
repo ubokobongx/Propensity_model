@@ -1,6 +1,9 @@
-"""SQL builders. Pure functions — no I/O."""
+"""SQL builders. Pure functions — no I/O. SQL only, no logic."""
 
-def id_digits() -> str:
+import config as cfg
+
+
+def _id_digits() -> str:
     return """REGEXP_REPLACE(COALESCE(
       CASE WHEN phone_number IS NOT NULL AND phone_number !~ '[^0-9]' THEN phone_number END,
       CASE WHEN distinct_id  IS NOT NULL AND distinct_id  !~ '[^0-9]' THEN distinct_id  END,
@@ -8,7 +11,7 @@ def id_digits() -> str:
     ), '[^0-9]', '')"""
 
 
-def std_phone_sql(col: str) -> str:
+def _std_phone(col: str) -> str:
     return f"""CASE
       WHEN LEN({col}) = 0 THEN NULL
       WHEN {col} LIKE '234%' THEN LEFT({col}, 13)
@@ -22,14 +25,14 @@ def std_phone_sql(col: str) -> str:
 def events_sql(min_h: int, max_h: int) -> str:
     return f"""
 WITH src AS (
-  SELECT {id_digits()} AS d, LOWER(event) AS event, CAST(created_at AS TIMESTAMP) AS event_timestamp,
-         display_name
-  FROM "ox_datawarehouse"."mixpanel"."mp_events"
+  SELECT {_id_digits()} AS d, LOWER(event) AS event,
+         CAST(created_at AS TIMESTAMP) AS event_timestamp, display_name
+  FROM {cfg.MIXPANEL_TABLE}
   WHERE created_at >= DATEADD(hour, -{max_h}, GETDATE())
     AND created_at <  DATEADD(hour, -{min_h}, GETDATE())
 )
 SELECT
-  {std_phone_sql('d')} AS phone_number,
+  {_std_phone('d')} AS phone_number,
   event, event_timestamp, display_name,
   CASE WHEN event LIKE 'investment%' OR event LIKE '%_investment' OR event LIKE 'check_investment%' THEN 1 ELSE 0 END AS is_investment_event,
   CASE WHEN event LIKE 'loan%'       OR event LIKE '%_loan'       THEN 1 ELSE 0 END AS is_loan_event,
@@ -188,14 +191,14 @@ def journey_sql(phone_list: str, use_window: bool, max_h: int) -> str:
     )
     return f"""
 SELECT * FROM (
-  SELECT {std_phone_sql("REGEXP_REPLACE(phone_number, '[^0-9]', '')")} AS phone_number,
+  SELECT {_std_phone("REGEXP_REPLACE(phone_number, '[^0-9]', '')")} AS phone_number,
          CAST(created_at AS TIMESTAMP) AS created_at,
          channels,
          full_name,
          UPPER(TRIM(decision_state))      AS decision_state,
          UPPER(TRIM(current_loan_status)) AS current_loan_status,
          ROW_NUMBER() OVER (PARTITION BY REGEXP_REPLACE(phone_number,'[^0-9]','') ORDER BY created_at DESC) AS rn
-  FROM "ox_datawarehouse"."oxygenx"."customer_journey"
+  FROM {cfg.JOURNEY_TABLE}
   WHERE phone_number IS NOT NULL
     AND REGEXP_REPLACE(phone_number, '[^0-9]', '') IN ({phone_list})
 {window_clause}) t
@@ -203,10 +206,10 @@ WHERE rn = 1 AND phone_number IS NOT NULL
 """
 
 
-def lookback_sql(table: str, days: int) -> str:
+def lookback_sql(days: int) -> str:
     return f"""
 SELECT DISTINCT phone_number, status, knock_off_reason
-FROM {table}
+FROM {cfg.TELESALES_TABLE}
 WHERE base_date >= DATEADD(day, -{days}, CURRENT_DATE)
   AND base_date <  CURRENT_DATE
 """

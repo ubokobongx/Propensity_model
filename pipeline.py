@@ -1,4 +1,4 @@
-"""Pure DataFrame logic. No I/O."""
+"""Pure DataFrame logic. No I/O. One function = one transformation stage."""
 
 import re
 
@@ -7,11 +7,13 @@ import pandas as pd
 
 import config as cfg
 
-DISBURSED_EVENTS = {"loan_disbursal_successful", "loans_taken_successfully", "loans_user_rate",
-                    "transfer_transfer_status_check_started", "transfer_transfer_status_check_successful",
-                    "transfer_save_receipt"}
+# Event sets (used only for feature computation)
+DISBURSED_EVENTS = {
+    "loan_disbursal_successful", "loans_taken_successfully", "loans_user_rate",
+    "transfer_transfer_status_check_started", "transfer_transfer_status_check_successful",
+    "transfer_save_receipt",
+}
 REJECT_EVENTS = {"loan_approval_failed", "loans_ineligible"}
-
 STAGE1_RETRY_EVENTS = {
     "onboarding_otp_verified_started", "onboarding_otp_verified_successful", "onboarding_otp_verified_failed",
     "login_start", "login_failed", "login_successful",
@@ -20,10 +22,13 @@ STAGE1_RETRY_EVENTS = {
     "faq_get_faqs_list_started", "faq_get_faqs_list_successful",
 }
 
-OUT_COLS = ["base_date", "phone_number", "display_name", "channel", "drop_off_stage",
-            "drop_off_time", "status", "priority_level", "total_session", "knock_off_reason"]
+OUT_COLS = [
+    "base_date", "phone_number", "display_name", "channel", "drop_off_stage",
+    "drop_off_time", "status", "priority_level", "total_session", "knock_off_reason",
+]
 
 
+# Stage 0: normalize a phone number
 def norm_phone(v):
     if pd.isna(v):
         return None
@@ -44,6 +49,7 @@ def norm_phone(v):
     return d
 
 
+# Stage 1: raw events -> per-customer feature frame
 def build_features(events: pd.DataFrame) -> pd.DataFrame:
     ev = events[events["stage_number"] > 0].copy()
     g  = ev.groupby("phone_number", sort=False)
@@ -56,14 +62,17 @@ def build_features(events: pd.DataFrame) -> pd.DataFrame:
     )
     ev["session_id"] = ev.groupby("phone_number")["new_session"].cumsum()
 
-    sess = (ev.groupby(["phone_number", "session_id"])["event_timestamp"]
-              .agg(lambda s: (s.max() - s.min()).total_seconds() / 60).rename("mins").reset_index())
-    session_minutes = sess.groupby("phone_number")["mins"].sum()
+    session_minutes = (
+        ev.groupby(["phone_number", "session_id"])["event_timestamp"]
+          .agg(lambda s: (s.max() - s.min()).total_seconds() / 60)
+          .groupby("phone_number").sum()
+    )
 
     furthest = ev.groupby("phone_number")["stage_number"].max()
     at_top   = ev[ev["stage_number"] == ev["phone_number"].map(furthest)]
     stage_minutes = at_top.groupby("phone_number")["event_timestamp"].agg(
-        lambda s: (s.max() - s.min()).total_seconds() / 60)
+        lambda s: (s.max() - s.min()).total_seconds() / 60
+    )
 
     gc = ev.groupby("phone_number")
     cust = pd.DataFrame({
@@ -79,10 +88,12 @@ def build_features(events: pd.DataFrame) -> pd.DataFrame:
         "approval_succeeded":   gc["event"].agg(lambda s: int((s == "loan_approval_successful").any())),
     }).fillna({"session_duration_min": 0, "stage_duration_min": 0}).reset_index()
 
-    ev_sorted = ev.sort_values(["phone_number", "event_timestamp"])
-    retry_counts = ev_sorted.groupby("phone_number", sort=False).apply(
-        lambda g: _stage1_retries(g) + _fallback_retries(g)
-    ).rename("retry_count")
+    retry_counts = (
+        ev.sort_values(["phone_number", "event_timestamp"])
+          .groupby("phone_number", sort=False)
+          .apply(lambda g: _stage1_retries(g) + _fallback_retries(g))
+          .rename("retry_count")
+    )
     cust = cust.merge(retry_counts, on="phone_number", how="left")
     cust["retry_count"] = cust["retry_count"].fillna(0).astype(int)
 
@@ -134,6 +145,7 @@ def _drop_off_label(r):
     return "early_dropout"
 
 
+# Stage 2: pre-join knock-offs (uses history)
 def apply_pre_join_rules(cust: pd.DataFrame, hist: pd.DataFrame):
     already_rej = set(hist.loc[hist["knock_off_reason"] == cfg.REASON_INELIGIBLE, "phone_number"].dropna())
     already_dis = set(hist.loc[hist["knock_off_reason"] == cfg.REASON_DISBURSED,  "phone_number"].dropna())
@@ -158,6 +170,7 @@ def apply_pre_join_rules(cust: pd.DataFrame, hist: pd.DataFrame):
     return cust[cust["status"] == "no_call"].copy(), cust[cust["status"] == "call"].copy()
 
 
+# Stage 3: post-join knock-offs (uses journey)
 def apply_post_join_rules(to_join: pd.DataFrame, cj: pd.DataFrame, no_call_df: pd.DataFrame):
     df = to_join.merge(cj.drop(columns=["rn"]), on="phone_number", how="left")
     df["display_name"] = df["full_name"]
@@ -191,6 +204,7 @@ def apply_post_join_rules(to_join: pd.DataFrame, cj: pd.DataFrame, no_call_df: p
     return survivors, no_call_df
 
 
+# Stage 4: score + band
 def score_and_band(survivors: pd.DataFrame) -> pd.DataFrame:
     call_df = survivors.copy()
     raw = _score_raw(call_df)
@@ -234,6 +248,7 @@ def _band_call(p):
     return "Moderate"
 
 
+# Stage 5: shape the final output frames
 def build_output(call_df: pd.DataFrame, no_call_df: pd.DataFrame, base_ts):
     def _build(frame, status):
         out = frame.copy()
